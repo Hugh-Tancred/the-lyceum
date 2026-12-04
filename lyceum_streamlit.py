@@ -9,6 +9,7 @@ import streamlit as st
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from datetime import datetime
+from uuid import uuid4
 from pypdf import PdfReader
 import io
 import time
@@ -52,45 +53,14 @@ SIMILARITY_THRESHOLD = 0.35
 
 st.set_page_config(
     page_title="The Novum Lyceum",
-    layout="wide",
+    layout="centered",
     initial_sidebar_state="collapsed",
     menu_items={
         'Get Help': None,
         'Report a bug': None,
-        'About': "The Novum Lyceum — A Platform for Theoretical Framework Integration through Artificial Deliberation"
+        'About': "The Novum Lyceum — a research forum for comparing theoretical frameworks."
     }
 )
-
-st.markdown("""
-<style>
-@import url('https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;1,400&family=Inter:wght@300;400;500&display=swap');
-
-.stApp {background: linear-gradient(160deg, #2C3E6B 0%, #3D5A8A 40%, #4A6FA5 100%); min-height: 100vh;}
-[data-testid="stDeployButton"] {display: none !important;}
-[data-testid="stSidebar"] {background: #1E2D4F;}
-[data-testid="collapsedControl"] {color: #E8EDF5 !important; background: #1E2D4F !important; opacity: 1 !important;}
-[data-testid="collapsedControl"] svg {fill: #E8EDF5 !important; opacity: 1 !important;}
-
-h1 {font-family: 'EB Garamond', serif !important; font-weight: 500 !important; font-size: 2.4rem !important; color: #E8EDF5 !important; letter-spacing: 0.02em !important;}
-h2, h3 {font-family: 'EB Garamond', serif !important; color: #D0D8EC !important;}
-p, div, label, .stMarkdown {font-family: 'Inter', sans-serif !important; font-weight: 300 !important; color: #C8D4E8 !important;}
-
-.speaker-genetics    {background: rgba(255,255,255,0.06); border-left: 3px solid #7EB8C9; padding: 15px; margin: 10px 0; border-radius: 2px;}
-.speaker-systems     {background: rgba(255,255,255,0.06); border-left: 3px solid #9BC4A0; padding: 15px; margin: 10px 0; border-radius: 2px;}
-.speaker-predictive  {background: rgba(255,255,255,0.06); border-left: 3px solid #C4A87E; padding: 15px; margin: 10px 0; border-radius: 2px;}
-.speaker-orchestrator{background: rgba(255,255,255,0.06); border-left: 3px solid #A89BC4; padding: 15px; margin: 10px 0; border-radius: 2px;}
-.speaker-human       {background: rgba(255,255,255,0.03); border-left: 3px solid #7A8FA6; padding: 15px; margin: 10px 0; border-radius: 2px;}
-.audio-panel         {background: rgba(0,0,0,0.2); border-radius: 4px; padding: 16px; margin: 12px 0; color: #C8D4E8;}
-.status-listening    {color: #7EB8C9; font-weight: 500;}
-.status-processing   {color: #C4A87E; font-weight: 500;}
-.status-idle         {color: #7A8FA6;}
-
-.stButton > button {font-family: 'Inter', sans-serif !important; font-weight: 400 !important; font-size: 0.85rem !important; letter-spacing: 0.08em !important; text-transform: uppercase !important; background: transparent !important; border: 1px solid rgba(200,212,232,0.4) !important; color: #C8D4E8 !important; border-radius: 2px !important; padding: 0.4rem 1.2rem !important;}
-.stButton > button:hover {border-color: #C8D4E8 !important; background: rgba(255,255,255,0.08) !important;}
-.stButton > button[kind="primary"] {border-color: #7EB8C9 !important; color: #7EB8C9 !important;}
-.stButton > button[kind="primary"]:hover {background: rgba(126,184,201,0.15) !important;}
-</style>
-""", unsafe_allow_html=True)
 
 # =============================================================================
 # SESSION STATE INITIALISATION
@@ -103,6 +73,7 @@ DEFAULTS = {
     'oai_client': None,
     # Conversation state
     'history': [],
+    'session_id': None,
     'drill_queue': [],
     'dd_pending': None,
     'flag_counter': 0,
@@ -110,7 +81,7 @@ DEFAULTS = {
     'clear_flag': False,
     'scroll_to_top': False,
     # Audio mode
-    'audio_mode': True,
+    'audio_mode': False,
     'audio_status': 'idle',
     'recording': False,
     'recorded_audio': None,
@@ -131,6 +102,9 @@ DEFAULTS = {
 for key, default_value in DEFAULTS.items():
     if key not in st.session_state:
         st.session_state[key] = default_value
+
+if st.session_state.session_id is None:
+    st.session_state.session_id = uuid4().hex[:12]
 
 # =============================================================================
 # AGENT PROMPTS
@@ -524,22 +498,60 @@ def call_agent(spec: str, user_message: str, drill_down_passage: str | None = No
     return resp.content
 
 
-def post_to_history(spec: str, text: str):
+def speaker_name(spec: str) -> str:
+    _, name, framework = SPEAKER_LABELS.get(spec, ('', spec.title(), ''))
+    return f"{name} · {framework}" if framework else name
+
+
+def post_to_history(
+    spec: str,
+    text: str,
+    *,
+    addressee: str | None = None,
+    reference_turn: int | None = None,
+    anchor: str | None = None,
+    is_paper: bool = False,
+):
     """Add an entry to the conversation history."""
     st.session_state.history.append({
         'spec': spec,
         'text': text,
         'timestamp': datetime.now().strftime("%H:%M"),
+        'turn': len(st.session_state.history) + 1,
+        'addressee': addressee,
+        'reference_turn': reference_turn,
+        'anchor': anchor,
+        'is_paper': is_paper,
     })
 
 
-def fire_query(target_spec: str, query_text: str, drill_down_passage: str | None = None) -> tuple[str, bytes | None]:
+def turn_details(item: dict) -> list[str]:
+    details = []
+    if item.get('addressee'):
+        details.append(f"To {speaker_name(item['addressee'])}")
+    if item.get('reference_turn') is not None:
+        details.append(f"Drill-down on turn {item['reference_turn']}")
+    if item.get('anchor'):
+        details.append(f"Anchor: {item['anchor']}")
+    if item.get('is_paper'):
+        details.append("Output paper")
+    return details
+
+
+def fire_query(
+    target_spec: str,
+    query_text: str,
+    drill_down_passage: str | None = None,
+    *,
+    reference_turn: int | None = None,
+    anchor: str | None = None,
+) -> tuple[str, bytes | None]:
     """
     Unified query firing: call agent, post to history, synthesise audio if in audio mode.
     Returns (response_text, audio_bytes_or_None).
     """
     _, label, _ = SPEAKER_LABELS[target_spec]
-    post_to_history('human', query_text)
+    post_to_history('human', query_text, addressee=target_spec, reference_turn=reference_turn, anchor=anchor)
 
     messages = build_messages(target_spec, query_text, drill_down_passage)
 
@@ -593,7 +605,7 @@ def check_password():
 # =============================================================================
 
 st.title("The Novum Lyceum")
-st.markdown("*A Platform for Theoretical Framework Integration through Artificial Deliberation*")
+st.caption("A research forum for comparing theoretical frameworks")
 
 check_password()
 
@@ -628,45 +640,17 @@ with st.sidebar:
         except Exception as e:
             st.warning(f"ElevenLabs not connected: {e}")
 
-    # Connection status
-    col_a, col_b, col_c = st.columns(3)
-    with col_a:
-        st.caption("Claude " + ("✅" if st.session_state.llm else "❌"))
-    with col_b:
-        st.caption("Whisper " + ("✅" if st.session_state.oai_client else "❌"))
-    with col_c:
-        st.caption("11L " + ("✅" if st.session_state.el_client else "❌"))
-
-    st.markdown("---")
-
-    # Audio mode toggle
-    st.session_state.audio_mode = st.toggle(
-                "Audio mode",
-        value=st.session_state.audio_mode,
-        help="Enable voice input (Whisper) and spoken agent responses (ElevenLabs)"
-    )
-
-    st.markdown("---")
-
-    # Session management
-    if st.button("Clear transcript"):
-        st.session_state.history = []
-        st.session_state.drill_queue = []
-        st.session_state.dd_pending = None
-        st.session_state.pending_audio = None
-        st.rerun()
-
-    st.markdown("---")
-
-    # Transcript download
+    st.subheader("Session")
     if st.session_state.history:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"lyceum_transcript_{timestamp}.txt"
-        lines = []
-        for item in st.session_state.history:
-            _, label, _ = SPEAKER_LABELS.get(item['spec'], ('', item['spec'].title(), ''))
-            ts = item.get('timestamp', '')
-            lines.append(f"[{label}] [{ts}]")
+        filename = f"lyceum_transcript_{st.session_state.session_id}.txt"
+        lines = [f"Session: {st.session_state.session_id}"]
+        revision = os.environ.get('RAILWAY_GIT_COMMIT_SHA')
+        if revision:
+            lines.append(f"Revision: {revision}")
+        lines.append("")
+        for turn, item in enumerate(st.session_state.history, 1):
+            lines.append(f"[Turn {turn}] [{speaker_name(item['spec'])}] [{item.get('timestamp', '')}]")
+            lines.extend(turn_details(item))
             lines.append(item['text'])
             lines.append("")
         st.download_button(
@@ -678,16 +662,16 @@ with st.sidebar:
     else:
         st.caption("No transcript to download yet.")
 
-    st.markdown("---")
-
     # Drill-down queue
+    st.divider()
     st.markdown("**Drill-down queue**")
     if st.session_state.drill_queue:
         to_remove = []
         for i, item in enumerate(st.session_state.drill_queue):
             col1, col2, col3 = st.columns([3, 1, 1])
             with col1:
-                st.caption(item['speaker'] + ': "' + item['text'][:60] + '..."')
+                source_turn = f"Turn {item['turn']} · " if item.get('turn') else ""
+                st.caption(source_turn + item['speaker'] + ': "' + item['text'][:60] + '..."')
             with col2:
                 if st.button("↓", key=f"send_{i}"):
                     st.session_state.dd_pending = item
@@ -703,10 +687,9 @@ with st.sidebar:
     else:
         st.caption("No items queued yet.")
 
-    st.markdown("---")
-
     # Draft paper
-    if st.button("Draft output paper", type="primary"):
+    st.divider()
+    if st.button("Draft output paper"):
         if not st.session_state.llm:
             st.warning("Not connected.")
         elif not st.session_state.history:
@@ -726,9 +709,25 @@ with st.sidebar:
             )
             with st.spinner("Coordinator is drafting the paper…"):
                 paper_text = call_agent('orchestrator', paper_prompt)
-            post_to_history('orchestrator', paper_text)
+            post_to_history('orchestrator', paper_text, is_paper=True)
             st.rerun()
 
+    with st.expander("Settings"):
+        st.session_state.audio_mode = st.toggle(
+            "Audio mode",
+            value=st.session_state.audio_mode,
+            help="Enable voice input and spoken responses.",
+        )
+        st.caption(f"Claude: {'connected' if st.session_state.llm else 'unavailable'}")
+        st.caption(f"Whisper: {'connected' if st.session_state.oai_client else 'unavailable'}")
+        st.caption(f"ElevenLabs: {'connected' if st.session_state.el_client else 'unavailable'}")
+        if st.button("Clear transcript"):
+            st.session_state.history = []
+            st.session_state.session_id = uuid4().hex[:12]
+            st.session_state.drill_queue = []
+            st.session_state.dd_pending = None
+            st.session_state.pending_audio = None
+            st.rerun()
 
 # =============================================================================
 # MAIN INTERFACE
@@ -743,7 +742,7 @@ if not st.session_state.llm:
 # This is the critical fix: audio playback must happen early in the render cycle,
 # not buried inside conditional blocks that may not execute after st.rerun()
 
-if st.session_state.pending_audio is not None:
+if st.session_state.audio_mode and st.session_state.pending_audio is not None:
     _, agent_label, _ = SPEAKER_LABELS.get(
         st.session_state.pending_audio_agent or 'orchestrator', ('', 'Agent', '')
     )
@@ -760,8 +759,7 @@ if st.session_state.pending_audio is not None:
 # =============================================================================
 
 if st.session_state.audio_mode:
-    st.markdown('<div class="audio-panel">', unsafe_allow_html=True)
-    st.markdown("### Voice Input")
+    st.subheader("Voice input")
 
     if not st.session_state.oai_client:
         st.warning("OpenAI API key required for voice input (Whisper transcription).")
@@ -811,11 +809,11 @@ if st.session_state.audio_mode:
                 if not query_to_fire:
                     st.error("Auto-fire aborted: query is empty after transcription.")
                     st.rerun()
-                prior_text = None
-                if st.session_state.dd_pending:
-                    prior_text = st.session_state.dd_pending['text']
-                    st.session_state.dd_pending = None
-                response_text, audio_bytes = fire_query(final_agent, query_to_fire, drill_down_passage=prior_text)
+                pending = st.session_state.dd_pending or {}
+                st.session_state.dd_pending = None
+                response_text, audio_bytes = fire_query(
+                    final_agent, query_to_fire, pending.get('text'), reference_turn=pending.get('turn')
+                )
                 st.session_state.transcription = ''
                 st.session_state.parsed_agent = None
                 st.session_state.parsed_drill_ref = None
@@ -857,7 +855,8 @@ if st.session_state.audio_mode:
                     if st.button("✅ Confirm drill-down match"):
                         st.session_state.dd_pending = {
                             'speaker': matched_label,
-                            'text': matched_item['text']
+                            'text': matched_item['text'],
+                            'turn': matched_item.get('turn'),
                         }
                         st.rerun()
                     if st.button("✕ Not this — select manually"):
@@ -899,13 +898,12 @@ if st.session_state.audio_mode:
                     st.error("Query is empty.")
                     st.stop()
 
-                prior_text = None
-                if st.session_state.dd_pending:
-                    prior_text = st.session_state.dd_pending['text']
-                    st.session_state.dd_pending = None
-
+                pending = st.session_state.dd_pending or {}
+                st.session_state.dd_pending = None
                 st.session_state.audio_status = 'generating'
-                response_text, audio_bytes = fire_query(final_agent, query_to_fire, drill_down_passage=prior_text)
+                response_text, audio_bytes = fire_query(
+                    final_agent, query_to_fire, pending.get('text'), reference_turn=pending.get('turn')
+                )
                 st.session_state.audio_status = 'idle'
 
                 # Clear transcription state
@@ -921,8 +919,7 @@ if st.session_state.audio_mode:
 
                 st.rerun()
 
-    st.markdown('</div>', unsafe_allow_html=True)
-    st.markdown("---")
+    st.divider()
     
 
 # =============================================================================
@@ -955,7 +952,9 @@ if st.session_state.dd_pending:
                 target_spec = RECIPIENT_MAP[dd_recipient]
                 post_to_history(
                     'human',
-                    f"[Drill-down to {dd_recipient}] Re: \"{pending['text'][:50]}...\"\n\n{dd_instruction.strip()}"
+                    f"[Drill-down to {dd_recipient}] Re: \"{pending['text'][:50]}...\"\n\n{dd_instruction.strip()}",
+                    addressee=target_spec,
+                    reference_turn=pending.get('turn'),
                 )
 
                 st.session_state.audio_status = 'generating'
@@ -994,16 +993,20 @@ if st.session_state.dd_pending:
 # TEXT INPUT PANEL
 # =============================================================================
 
-with st.expander("Text input", expanded=True):
+ANCHOR_SEPARATOR = "\n\n---\nANCHOR PAPER:\n\n"
+
+with st.container(border=True):
+    st.subheader("Chair’s query")
 
     recipient = st.selectbox(
-        "Address to:",
+        "Address to",
         ["Robert (Genetics)", "Linda (Dynamic Systems)", "Carl (Predictive Cognition)", "Coordinator"],
+        format_func=lambda option: speaker_name(RECIPIENT_MAP[option]),
         key="text_recipient"
     )
 
     uploaded_pdf = st.file_uploader(
-        "Upload anchor paper (PDF):",
+        "Anchor paper (PDF)",
         type="pdf",
         help="Paper text will be appended to your query automatically."
     )
@@ -1012,7 +1015,7 @@ with st.expander("Text input", expanded=True):
         try:
             reader = PdfReader(io.BytesIO(uploaded_pdf.read()))
             pdf_text = "\n\n".join(page.extract_text() or "" for page in reader.pages)
-            st.success(f"Paper loaded: {uploaded_pdf.name} ({len(reader.pages)} pages)")
+            st.caption(f"{uploaded_pdf.name} · {len(reader.pages)} pages")
         except Exception as e:
             st.error(f"Could not read PDF: {e}")
 
@@ -1031,10 +1034,12 @@ with st.expander("Text input", expanded=True):
         if query.strip():
             full_query = query.strip()
             if pdf_text:
-                full_query = full_query + "\n\n---\nANCHOR PAPER:\n\n" + pdf_text
+                full_query = full_query + ANCHOR_SEPARATOR + pdf_text
 
             target_spec = RECIPIENT_MAP[recipient]
-            response_text, audio_bytes = fire_query(target_spec, full_query)
+            response_text, audio_bytes = fire_query(
+                target_spec, full_query, anchor=uploaded_pdf.name if pdf_text else None
+            )
             st.session_state.clear_flag = True
 
             if audio_bytes:
@@ -1049,52 +1054,44 @@ with st.expander("Text input", expanded=True):
 # TRANSCRIPT
 # =============================================================================
 
-st.markdown("---")
-st.markdown("### Forum Transcript")
-st.caption("Most recent exchange shown first. Use Ctrl+F to search.")
+st.subheader("Forum transcript")
+st.caption(f"Session {st.session_state.session_id} · Newest turn first")
 
 if st.session_state.history:
-    for idx, item in reversed(list(enumerate(st.session_state.history))):
-        icon, label, _ = SPEAKER_LABELS.get(item['spec'], ('❓', item['spec'].title(), ''))
-        ts = item.get('timestamp', '')
+    numbered_history = list(enumerate(st.session_state.history, 1))
+    papers = [(turn, item) for turn, item in numbered_history if item.get('is_paper')]
+    for turn, item in reversed(papers):
+        with st.expander(f"Coordinator’s output paper · Turn {turn}"):
+            st.markdown(item['text'])
 
-        st.markdown(
-            f'<div class="speaker-{item["spec"]}">'
-            f'<strong>{icon} {label}</strong>'
-            f'<span style="color:#888;font-size:0.85em;"> {ts}</span>'
-            f'<br><br>{item["text"]}'
-            f'</div>',
-            unsafe_allow_html=True
-        )
+    for turn, item in reversed(numbered_history):
+        if item.get('is_paper'):
+            continue
+        label = speaker_name(item['spec'])
+        with st.container(border=True):
+            st.markdown(f"**Turn {turn} · {label}**")
+            st.caption(" · ".join([item.get('timestamp', ''), *turn_details(item)]).strip(" ·"))
+            body = item['text']
+            if item.get('anchor'):
+                body, _, anchor_text = body.partition(ANCHOR_SEPARATOR)
+            st.markdown(body)
+            if item.get('anchor') and anchor_text:
+                with st.expander("Anchor text sent with this turn"):
+                    st.text(anchor_text)
 
-        # Drill-down flagging (text mode only)
-        if item['spec'] in SPECIALIST_SEQUENCE and not st.session_state.audio_mode:
-            flag_key = f"flag_{idx}_{st.session_state.flag_counter}"
-            flag_text = st.text_input(
-                "Flag passage for drill-down:",
-                key=flag_key,
-                placeholder="Paste a phrase to queue for follow-up…",
-                label_visibility="collapsed"
-            )
-            if st.button("➕ Add to queue", key=f"add_{idx}"):
-                if flag_text.strip():
-                    st.session_state.drill_queue.append({
-                        'speaker': label,
-                        'text': flag_text.strip()
-                    })
-                    st.session_state.flag_counter += 1
-                    st.rerun()
+            if item['spec'] in SPECIALIST_SEQUENCE and not st.session_state.audio_mode:
+                with st.expander("Flag a passage for drill-down"):
+                    flag_text = st.text_input(
+                        "Passage to flag",
+                        key=f"flag_{turn}_{st.session_state.flag_counter}",
+                    )
+                    if st.button("Add to queue", key=f"add_{turn}") and flag_text.strip():
+                        st.session_state.drill_queue.append({
+                            'speaker': label,
+                            'text': flag_text.strip(),
+                            'turn': turn,
+                        })
+                        st.session_state.flag_counter += 1
+                        st.rerun()
 else:
-    st.info("No exchanges yet. Address your first query above.")
-
-# =============================================================================
-# FOOTER
-# =============================================================================
-
-st.markdown("---")
-st.markdown(
-    '<p style="text-align:center; color:#8B7355; font-style:italic;">'
-    'The Novum Lyceum — Where theoretical frameworks engage in productive discourse'
-    '</p>',
-    unsafe_allow_html=True
-)
+    st.caption("Submitted queries and responses will appear here.")
